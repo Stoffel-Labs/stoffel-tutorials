@@ -1,0 +1,17 @@
+# run-args: --client-input 0=1 --client-input 1=0 --client-input 2=1
+# Rust SDK quickstart: private launch approval tally.
+#
+# The host app knows the proposal, public voter slots, and approval threshold.
+# Each voter contributes one private yes/no bit through ClientStore. Stoffel
+# opens only the aggregate yes-vote count, so the Rust service can decide whether
+# the public threshold passed without receiving each voter's ballot.
+
+def main() -> int64:
+  var yes_votes = Share.from_clear_int(0, 64)
+  var client_count = ClientStore.get_number_input_clients()
+
+  for client_id in 0..client_count:
+    var vote = ClientStore.take_share(client_id, 0)
+    yes_votes = Share.add(yes_votes, vote)
+
+  return yes_votes.reveal()

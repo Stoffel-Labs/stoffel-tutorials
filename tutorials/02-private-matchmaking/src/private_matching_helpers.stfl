@@ -1,0 +1,32 @@
+# Secret-bit helpers for the private Gale-Shapley tutorial.
+#
+# These are small arithmetic-circuit building blocks written from scratch for
+# the tutorial. Inputs are secret bits encoded as shares of 0 or 1.
+#
+# Programming model lesson: when an algorithm's branch condition is private,
+# the tutorial cannot use the host language's ordinary Boolean operators as
+# plaintext decisions. These helpers re-express NOT/AND/XOR/OR as arithmetic over
+# shares so higher-level matching code can update private matrices without
+# revealing the branch trace.
+# Construction reference for the Boolean gates below: standard arithmetic
+# encodings of Boolean circuits over secret bits, as used in GMW-style secure
+# circuit evaluation (Goldreich, Micali, Wigderson, STOC 1987):
+# NOT(a)=1-a, AND(a,b)=a*b, XOR(a,b)=a+b-2ab, OR(a,b)=a+b-ab.
+
+def bit_not(a: Share) -> Share:
+  return Share.from_clear_int(1, 1) - Share.retag(a, 1)
+
+def bit_and(a: Share, b: Share) -> Share:
+  return Share.retag(Share.retag(a, 1) * Share.retag(b, 1), 1)
+
+def bit_xor(a: Share, b: Share) -> Share:
+  var ab = bit_and(a, b)
+  return Share.retag((Share.retag(a, 1) + Share.retag(b, 1)) - (ab * Share.from_clear_int(2, 1)), 1)
+
+def bit_or(a: Share, b: Share) -> Share:
+  var aa = Share.retag(a, 1)
+  var bb = Share.retag(b, 1)
+  return Share.retag((aa + bb) - (aa * bb), 1)
+
+def bit_to_int(a: Share) -> Share:
+  return Share.retag(a, 64)

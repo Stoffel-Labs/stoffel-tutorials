@@ -1,0 +1,12 @@
+[package]
+name = "n-party-battleship-tutorial"
+version = "0.1.0"
+edition = "2021"
+default-run = "n-party-battleship-tutorial"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+stoffel = { package = "stoffel-rust-sdk", version = "0.1.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

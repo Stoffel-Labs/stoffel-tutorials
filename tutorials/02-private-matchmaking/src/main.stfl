@@ -1,0 +1,79 @@
+# run-args: --client-input 0=1,0,1,0 --client-input 1=0,1,1,0 --client-input 2=1,0,0,1 --client-input 3=1,0,0,1 --client-input 4=0,1,1,0 --client-input 5=1,0,1,0
+# Private feature-vector Gale-Shapley matching.
+#
+# This main file is intentionally app-shaped: reusable secret-bit helpers live in
+# `private_matching_helpers.stfl`, the feature-derived generalized matching
+# algorithm lives in `feature_stable_matching.stfl`, and this file's small
+# walkthrough shell loads one public sample cohort from separate private client
+# slots. The core matching algorithm is n-by-n.
+#
+# Programming model lesson: the normal backend can materialize vectors, scores,
+# rankings, proposals, and rejection paths as ordinary data structures. This
+# Stoffel version only materializes the public shape. The sensitive algorithm
+# trace is represented as private shares and passed into helper circuits that
+# rebuild scoring, ranking, and state updates without opening them.
+#
+# Encoding:
+# - proposers are alice=0, bob=1, river=2
+# - receivers are casey=0, devon=1, emery=2
+# - features are outdoors=[1,0], books=[0,1]
+#
+# Each dater client contributes two one-hot vectors:
+# - feature vector: what feature this dater has
+# - preference vector: what feature this dater prefers in a match
+
+import feature_stable_matching
+
+def client_vec(client_slot: int64, start_index: int64, feature_count: int64) -> list[Share]:
+  # Load one private vector from one client payload. The client slot and vector
+  # length are public wiring decisions; the vector entries are private shares.
+  # This keeps the app service from flattening every dater's private context into
+  # a server-owned plaintext table before matching.
+  var values: list[Share] = []
+  var i = 0
+  while i < feature_count:
+    var value: secret int64 = ClientStore.take_share(client_slot, start_index + i)
+    values.append(value)
+    i = i + 1
+  return values
+
+def main() -> int64:
+  var input_client_count = ClientStore.get_number_input_clients()
+  var n = input_client_count / 2
+  var feature_count = 2
+
+  var proposer_features: list[list[Share]] = []
+  var proposer_preferences: list[list[Share]] = []
+  var receiver_features: list[list[Share]] = []
+  var receiver_preferences: list[list[Share]] = []
+
+  # Proposer client slots are 0..n. Receiver client slots are n..2n.
+  # This public slot layout defines the circuit shape for the local run; it does
+  # not make the feature or preference vectors public.
+  for proposer_slot in 0..n:
+    proposer_features.append(client_vec(proposer_slot, 0, feature_count))
+    proposer_preferences.append(client_vec(proposer_slot, feature_count, feature_count))
+
+  for receiver_index in 0..n:
+    var receiver_slot = n + receiver_index
+    receiver_features.append(client_vec(receiver_slot, 0, feature_count))
+    receiver_preferences.append(client_vec(receiver_slot, feature_count, feature_count))
+
+  var matches = stable_match_from_features(
+    proposer_features,
+    proposer_preferences,
+    receiver_features,
+    receiver_preferences,
+    n,
+    feature_count
+  )
+
+  var encoded = Share.from_clear_int(0, 64)
+  var i = 0
+  while i < n:
+    # Encode the final proposer->receiver matching as one opened integer for the
+    # tutorial CLI. The matching opens; intermediate scores, rankings, proposals,
+    # conflicts, and rejections remain private inside the computation.
+    encoded = (encoded * Share.from_clear_int(n, 64)) + matches[i]
+    i = i + 1
+  return encoded.reveal()

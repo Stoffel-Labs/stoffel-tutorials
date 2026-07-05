@@ -1,0 +1,15 @@
+[package]
+name = "rust-sdk-quickstart"
+version = "0.1.0"
+edition = "2021"
+default-run = "rust-sdk-quickstart"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+stoffel = { package = "stoffel-rust-sdk", path = "../../../stoffel/crates/stoffel-rust-sdk" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[build-dependencies]
+stoffel-bindgen = { path = "../../../stoffel/crates/stoffel-bindgen" }

@@ -1,0 +1,204 @@
+# Generalized feature-vector stable matching for the private dating tutorial.
+#
+# Daters are represented by two private one-hot vectors:
+# - their own feature vector, e.g. outdoors=[1,0], books=[0,1]
+# - their preference vector over those features
+#
+# This module derives private preference rankings from feature compatibility
+# scores and runs a fixed-round Gale-Shapley/deferred-acceptance circuit for
+# n proposers and n receivers. `n` and `feature_count` are public circuit shape
+# parameters; the vectors, scores, proposals, conflicts, and held matches remain
+# private.
+#
+# Programming model lesson: this file rewrites basic matching functionality that
+# a normal backend would get from sorting, branching, mutable maps, and early
+# exits. In MPC, the public loops define the circuit; private scores and proposal
+# state move through arithmetic gates and one-hot vectors until the final match
+# is explicitly opened by `main.stfl`.
+
+import private_matching_helpers
+
+def feature_score(preference: list[Share], candidate_features: list[Share], feature_count: int64) -> Share:
+  # Dot product over private one-hot or multi-hot vectors. The result is a secret
+  # compatibility score. The tutorial sample uses one-hot vectors, so scores are
+  # bits; the loop is written generically over the public feature_count.
+  # Construction reference: standard linear scoring / scalar product over secret
+  # shared vectors, evaluated as an arithmetic circuit; see GMW-style circuit
+  # evaluation (Goldreich, Micali, Wigderson, STOC 1987). The app-level stable
+  # matching rule is Gale and Shapley, "College Admissions and the Stability of
+  # Marriage" (American Mathematical Monthly, 1962).
+  var score = Share.from_clear_int(0, 1)
+  var k = 0
+  while k < feature_count:
+    score = score + (Share.retag(preference[k], 1) * Share.retag(candidate_features[k], 1))
+    k = k + 1
+  return Share.retag(score, 1)
+
+def choose_best_candidate(candidates: list[Share], scores: list[Share], n: int64) -> list[Share]:
+  # Return a one-hot vector selecting the first candidate with score=1 if any
+  # candidate has score=1; otherwise select the first candidate in public order.
+  # Construction reference: fixed public scan with secret selectors. This is the
+  # arithmetic-circuit form of an argmax with public tie-breaking, built from
+  # Boolean gates instead of secret-dependent branches.
+  #
+  # This replaces "sort candidates by score" with a public scan. The scan leaks
+  # only the public candidate count and tie-break rule, not which private score
+  # caused the selected one-hot bit to become 1.
+  var has_high = Share.from_clear_int(0, 1)
+  var i = 0
+  while i < n:
+    has_high = bit_or(has_high, Share.retag(candidates[i], 1) * Share.retag(scores[i], 1))
+    i = i + 1
+
+  var selected: list[Share] = []
+  var found = Share.from_clear_int(0, 1)
+  i = 0
+  while i < n:
+    var candidate = Share.retag(candidates[i], 1)
+    var score = Share.retag(scores[i], 1)
+    var high_candidate = candidate * score
+    var fallback_candidate = candidate
+    var effective = (has_high * high_candidate) + (bit_not(has_high) * fallback_candidate)
+    var take = effective * bit_not(found)
+    selected.append(Share.retag(take, 1))
+    found = bit_or(found, take)
+    i = i + 1
+  return selected
+
+def derive_proposer_choice(
+  proposer_preference: list[Share],
+  receiver_features: list[list[Share]],
+  already_proposed: list[Share],
+  n: int64,
+  feature_count: int64
+) -> list[Share]:
+  # Choose the best receiver this proposer has not yet proposed to. Rankings are
+  # derived from private feature scores; ties use the public receiver order.
+  # The output is a private one-hot vector, not a plaintext receiver index.
+  var candidates: list[Share] = []
+  var scores: list[Share] = []
+  var r = 0
+  while r < n:
+    candidates.append(bit_not(already_proposed[r]))
+    scores.append(feature_score(proposer_preference, receiver_features[r], feature_count))
+    r = r + 1
+  return choose_best_candidate(candidates, scores, n)
+
+def choose_receiver_hold(
+  receiver_preference: list[Share],
+  proposer_features: list[list[Share]],
+  candidates: list[Share],
+  n: int64,
+  feature_count: int64
+) -> list[Share]:
+  # A receiver chooses one candidate from the current held proposer plus new
+  # proposals. The selected proposer remains private as a one-hot vector.
+  # A normal implementation would branch on the receiver's ranking. Here the
+  # receiver's preference is applied through private scores and secret selection.
+  var scores: list[Share] = []
+  var p = 0
+  while p < n:
+    scores.append(feature_score(receiver_preference, proposer_features[p], feature_count))
+    p = p + 1
+  return choose_best_candidate(candidates, scores, n)
+
+def stable_match_from_features(
+  proposer_features: list[list[Share]],
+  proposer_preferences: list[list[Share]],
+  receiver_features: list[list[Share]],
+  receiver_preferences: list[list[Share]],
+  n: int64,
+  feature_count: int64
+) -> list[Share]:
+  # Generalized fixed-round Gale-Shapley/deferred acceptance.
+  #
+  # Construction reference: Gale-Shapley/deferred acceptance (Gale and Shapley,
+  # 1962) represented as a fixed public loop of n rounds. The usual mutable
+  # state (who is held, who is free, and which proposals were sent) is encoded as
+  # secret one-hot matrices and updated with arithmetic Boolean gates instead of
+  # secret-dependent branching.
+  #
+  # Return proposer->receiver matches as a list of n secret receiver indices.
+  # The function deliberately runs a fixed public number of rounds. It does not
+  # exit early when everyone is matched, because that would make the stopping
+  # condition part of the observable trace.
+
+  var proposal_sent: list[list[Share]] = []
+  var receiver_hold: list[list[Share]] = []
+
+  var i = 0
+  while i < n:
+    var sent_row: list[Share] = []
+    var hold_row: list[Share] = []
+    var j = 0
+    while j < n:
+      sent_row.append(Share.from_clear_int(0, 1))
+      hold_row.append(Share.from_clear_int(0, 1))
+      j = j + 1
+    proposal_sent.append(sent_row)
+    receiver_hold.append(hold_row)
+    i = i + 1
+
+  var round = 0
+  while round < n:
+    var proposer_matched: list[Share] = []
+    var p = 0
+    while p < n:
+      var held = Share.from_clear_int(0, 1)
+      var held_r = 0
+      while held_r < n:
+        held = bit_or(held, receiver_hold[held_r][p])
+        held_r = held_r + 1
+      proposer_matched.append(held)
+      p = p + 1
+
+    var proposals: list[list[Share]] = []
+    p = 0
+    while p < n:
+      var free = bit_not(proposer_matched[p])
+      var choice = derive_proposer_choice(proposer_preferences[p], receiver_features, proposal_sent[p], n, feature_count)
+      var proposal_row: list[Share] = []
+      var proposal_r = 0
+      while proposal_r < n:
+        proposal_row.append(Share.retag(free * choice[proposal_r], 1))
+        proposal_r = proposal_r + 1
+      proposals.append(proposal_row)
+      p = p + 1
+
+    var new_proposal_sent: list[list[Share]] = []
+    p = 0
+    while p < n:
+      var updated_sent_row: list[Share] = []
+      var sent_r = 0
+      while sent_r < n:
+        updated_sent_row.append(bit_or(proposal_sent[p][sent_r], proposals[p][sent_r]))
+        sent_r = sent_r + 1
+      new_proposal_sent.append(updated_sent_row)
+      p = p + 1
+    proposal_sent = new_proposal_sent
+
+    var new_receiver_hold: list[list[Share]] = []
+    var r2 = 0
+    while r2 < n:
+      var candidates: list[Share] = []
+      p = 0
+      while p < n:
+        candidates.append(bit_or(receiver_hold[r2][p], proposals[p][r2]))
+        p = p + 1
+      new_receiver_hold.append(choose_receiver_hold(receiver_preferences[r2], proposer_features, candidates, n, feature_count))
+      r2 = r2 + 1
+    receiver_hold = new_receiver_hold
+
+    round = round + 1
+
+  var matches: list[Share] = []
+  p = 0
+  while p < n:
+    var match_index = Share.from_clear_int(0, 64)
+    var r3 = 0
+    while r3 < n:
+      match_index = match_index + (Share.retag(receiver_hold[r3][p], 64) * Share.from_clear_int(r3, 64))
+      r3 = r3 + 1
+    matches.append(match_index)
+    p = p + 1
+  return matches

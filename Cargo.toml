@@ -1,0 +1,8 @@
+[workspace]
+members = [
+  "tutorials/00-rust-sdk-quickstart",
+  "tutorials/01-private-lottery",
+  "tutorials/02-private-matchmaking",
+  "tutorials/03-n-party-battleship",
+]
+resolver = "2"

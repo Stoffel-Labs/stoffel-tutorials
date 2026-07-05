@@ -1,0 +1,104 @@
+# run-args: --client-input 0=2 --client-input 1=0,1,1,0,0,0,0,0,2
+# N-party Battleship private state transition over a public-length board.
+#
+# Reusable missing MPC primitives live in `mpc_helpers.stfl`; this file contains
+# only the game-specific state transition.
+#
+# Programming model lesson: a normal backend can index `board[shot]`, branch on
+# hit/miss, and mutate one cell. This Stoffel version rebuilds those basic
+# operations as a private state machine: public loops, equality selectors,
+# oblivious lookup, secret-bit updates, and an explicit reveal-policy output.
+#
+# Private inputs:
+#   attacker client slot 0:
+#   shot_index        coordinate to check, encoded 0..cell_count-1
+#
+#   target client slot 1:
+#   board             target player's hidden board cells
+#   hit_mask          target player's previous hit state
+#   remaining_before  target player's private remaining ship cells
+#
+# Authorized output: 100*hit + 10*fresh_hit + sunk.
+# For the sample input, board[2]=1, hit_mask[2]=0, remaining=2, shot=2,
+# so the output is 110: hit=true, fresh_hit=true, sunk=false.
+
+import mpc_helpers
+
+def resolve_private_shot(
+  board: list[Share],
+  hit_mask: list[Share],
+  remaining_before: Share,
+  shot_index: Share,
+  cell_count: int64,
+  l: int64,
+  kappa: int64
+) -> Share:
+  # General private state-transition core. `cell_count` is public for this game
+  # shape; board cells, hit state, remaining health, and shot coordinate are
+  # private. The loop touches every cell, so the access pattern does not reveal
+  # the shot coordinate.
+  #
+  # Private coordinate lookup. Every cell is touched; the access pattern does
+  # not reveal shot_index. This is the illustrative replacement for direct array
+  # indexing with a private coordinate.
+  # Construction reference: one-hot oblivious lookup / linear scan selection,
+  # implemented in `mpc_helpers.oblivious_read` and matching the Stoffel example
+  # `mpc_oblivious_read/main.stfl`.
+  var hit = Share.retag(oblivious_read(board, shot_index, l, kappa), 1)
+  var already_hit = Share.retag(oblivious_read(hit_mask, shot_index, l, kappa), 1)
+  var fresh_hit = hit * bit_not(already_hit)
+
+  # Private state update for the selected cell. The updated mask is computed but
+  # not opened in this single-transition CLI demo. The host app could persist the
+  # updated private state in a larger game flow; this sample opens only the shot
+  # result chosen by the tutorial policy.
+  # Construction reference: private state transition by public-loop scan and
+  # secret equality selectors, using the same arithmetic mux/Boolean circuit
+  # pattern as GMW-style circuit evaluation (Goldreich, Micali, Wigderson, STOC
+  # 1987). No branch depends on the private shot coordinate.
+  var updated_mask: list[Share] = []
+  var i = 0
+  while i < cell_count:
+    var selected = equal(shot_index, Share.from_clear_int(i, l), l, kappa)
+    var update_this_cell = selected * fresh_hit
+    updated_mask.append(bit_or(hit_mask[i], update_this_cell))
+    i = i + 1
+
+  var remaining_after = remaining_before - Share.retag(fresh_hit, 64)
+  var sunk = equal(remaining_after, Share.from_clear_int(0, 64), l, kappa)
+
+  discard updated_mask
+  var encoded = (Share.retag(hit, 64) * Share.from_clear_int(100, 64)) + (Share.retag(fresh_hit, 64) * Share.from_clear_int(10, 64)) + Share.retag(sunk, 64)
+  return encoded
+
+def main() -> int64:
+  var cell_count = 4
+  var l = 4
+  var kappa = 4
+  var board: list[Share] = []
+  var hit_mask: list[Share] = []
+
+  # Checked-in CLI walkthrough shell for a four-cell board. The reusable helper
+  # above and the Rust SDK app path are public-length; these explicit loads keep
+  # the CLI sample's ClientStore shape easy for the current compiler to infer.
+  var board0: secret int64 = ClientStore.take_share(1, 0)
+  var board1: secret int64 = ClientStore.take_share(1, 1)
+  var board2: secret int64 = ClientStore.take_share(1, 2)
+  var board3: secret int64 = ClientStore.take_share(1, 3)
+  board.append(board0)
+  board.append(board1)
+  board.append(board2)
+  board.append(board3)
+
+  var hit0: secret int64 = ClientStore.take_share(1, 4)
+  var hit1: secret int64 = ClientStore.take_share(1, 5)
+  var hit2: secret int64 = ClientStore.take_share(1, 6)
+  var hit3: secret int64 = ClientStore.take_share(1, 7)
+  hit_mask.append(hit0)
+  hit_mask.append(hit1)
+  hit_mask.append(hit2)
+  hit_mask.append(hit3)
+
+  var remaining_before: secret int64 = ClientStore.take_share(1, 8)
+  var shot_index: secret int64 = ClientStore.take_share(0, 0)
+  return resolve_private_shot(board, hit_mask, remaining_before, shot_index, cell_count, l, kappa).reveal()

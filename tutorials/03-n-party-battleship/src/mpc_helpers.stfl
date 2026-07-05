@@ -1,0 +1,120 @@
+# MPC helper functions for the Battleship private state-transition tutorial.
+#
+# These functions are kept in a separate module to make the app file look more
+# like a real Stoffel app: reusable privacy primitives live here; game-specific
+# state-transition logic lives in `main.stfl`.
+#
+# Programming model lesson: Battleship needs operations a plaintext backend gets
+# for free, such as equality checks, Boolean OR, less-than, and array reads. In a
+# private state transition those operations must be expressed as arithmetic over
+# shares so the chosen cell, previous hit state, and hidden board do not become
+# provider-visible control flow.
+
+def random_bit() -> Share:
+  # Construction reference: this follows the random-bit helper used in the
+  # Stoffel source examples `mpc_secure_comparison/main.stfl` and
+  # `mpc_select_minmax/main.stfl`: sample a random nonzero field element,
+  # open its square, divide by the public square root, and map +/-1 to 0/1.
+  while True:
+    var r = Share.random_field()
+    var r_squared = Share.open_field(r * r)
+    if Field.is_zero(r_squared):
+      continue
+    var r_prime_inv = Field.inverse(Field.sqrt(r_squared))
+    var two_inv = Field.inverse(Field.from_int(2))
+    var c = Share.mul_field(r, r_prime_inv)
+    var a = Share.mul_field(Share.add_field(c, Field.one()), two_inv)
+    return Share.retag(a, 1)
+
+def pow2(i: int64) -> int64:
+  var p = 1
+  var k = 0
+  while k < i:
+    p = p * 2
+    k = k + 1
+  return p
+
+def combine_bits(bits: list[Share], n: int64) -> Share:
+  # Construction reference: standard arithmetic reconstruction of an integer
+  # from little-endian secret bits, also used by the Stoffel comparison examples.
+  var acc = Share.retag(bits[0], 64) * Share.from_clear_int(1, 64)
+  var i = 1
+  while i < n:
+    acc = acc + (Share.retag(bits[i], 64) * Share.from_clear_int(pow2(i), 64))
+    i = i + 1
+  return Share.retag(acc, 64)
+
+def less_than(a: Share, b: Share, l: int64, kappa: int64) -> Share:
+  # Construction reference: masked comparison via random-bit decomposition, as in
+  # the Stoffel examples `mpc_secure_comparison/main.stfl` and
+  # `mpc_select_minmax/main.stfl`; related published constructions include
+  # Nishide and Ohta, "Multiparty Computation for Interval, Equality, and
+  # Comparison Without Bit-Decomposition Protocol" (PKC 2007) and Catrina/Saxena,
+  # "Secure Computation with Fixed-Point Numbers" (FC 2010).
+  var z = (Share.retag(a, 64) - Share.retag(b, 64)) + Share.from_clear_int(pow2(l), 64)
+  var rbits: list[Share] = []
+  var i = 0
+  while i < (l + 1):
+    rbits.append(random_bit())
+    i = i + 1
+  var r_low = combine_bits(rbits, l + 1)
+  var r_high = Share.retag(Share.random_int(kappa), 64)
+  var r = r_low + (r_high * Share.from_clear_int(pow2(l + 1), 64))
+  var c = (z + r).reveal()
+  var borrow = Share.from_clear_int(0, 1)
+  i = 0
+  while i < l:
+    var ci = (c shr i) and 1
+    var ri = rbits[i]
+    var rb = ri * borrow
+    if ci == 0:
+      borrow = Share.retag((ri + borrow) - rb, 1)
+    else:
+      borrow = Share.retag(rb, 1)
+    i = i + 1
+  var cl = (c shr l) and 1
+  var rl = rbits[l]
+  var rlb = rl * borrow
+  var zl = (rl + borrow) - (rlb * Share.from_clear_int(2, 1))
+  if cl == 1:
+    zl = Share.from_clear_int(1, 1) - zl
+  return Share.from_clear_int(1, 1) - Share.retag(zl, 1)
+
+def equal(a: Share, b: Share, l: int64, kappa: int64) -> Share:
+  # Construction reference: equality derived from two private comparisons,
+  # `a == b` iff NOT(a < b) AND NOT(b < a). This is the standard order-based
+  # equality reduction used with secure comparison circuits.
+  var nlt = Share.from_clear_int(1, 1) - less_than(a, b, l, kappa)
+  var ngt = Share.from_clear_int(1, 1) - less_than(b, a, l, kappa)
+  return nlt * ngt
+
+def bit_not(a: Share) -> Share:
+  # Construction reference: arithmetic encoding of Boolean NOT over a secret bit,
+  # `1-a`, from GMW-style circuit evaluation (Goldreich, Micali, Wigderson,
+  # STOC 1987).
+  return Share.from_clear_int(1, 1) - Share.retag(a, 1)
+
+def bit_or(a: Share, b: Share) -> Share:
+  # Construction reference: arithmetic encoding of Boolean OR over secret bits,
+  # `a + b - ab`, from standard Boolean-circuit-to-arithmetic-circuit lowering
+  # used in GMW-style secure computation.
+  var aa = Share.retag(a, 1)
+  var bb = Share.retag(b, 1)
+  return Share.retag((aa + bb) - (aa * bb), 1)
+
+def oblivious_read(arr: list[Share], idx: Share, l: int64, kappa: int64) -> Share:
+  # Construction reference: one-hot oblivious array access, also called linear
+  # scan selection: sum_j equal(idx,j) * arr[j]. This is the same selection
+  # pattern used in arithmetic-circuit MPC and in the Stoffel example
+  # `mpc_oblivious_read/main.stfl`.
+  #
+  # This is the key replacement for `arr[idx]` when `idx` is private. The loop
+  # touches every public cell and privately selects the matching one, so the
+  # access pattern itself does not disclose the shot coordinate.
+  var acc = Share.from_clear_int(0, 64)
+  var j = 0
+  while j < len(arr):
+    var eq = equal(idx, Share.from_clear_int(j, l), l, kappa)
+    acc = acc + (Share.retag(eq, 64) * Share.retag(arr[j], 64))
+    j = j + 1
+  return acc

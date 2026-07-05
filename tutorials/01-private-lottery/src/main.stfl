@@ -1,0 +1,141 @@
+# run-args: --client-input 0=1 --client-input 1=1 --client-input 2=1
+# Private Lottery: privately draw n random tickets and reveal only the winner index.
+#
+# Programming model lesson: this file intentionally rebuilds ordinary backend
+# operations such as randomness, comparison, winner selection, and branching as
+# MPC circuit pieces. The extra helper code is part of the tutorial: private
+# values can be computed over, but they cannot be used as normal backend branch
+# conditions or plaintext sort keys.
+#
+# Demonstrates both typed `secret int64` values and generic `Share` helpers.
+# Private inputs: one eligibility bit per participant client slot.
+# Private state: MPC-generated random tickets and comparison bits.
+# Public output: winner index. Raw tickets and eligibility bits are not opened.
+
+def random_bit() -> Share:
+  # Construction reference: this follows the random-bit helper used in the
+  # Stoffel source examples `mpc_secure_comparison/main.stfl` and
+  # `mpc_select_minmax/main.stfl`: sample a random nonzero field element,
+  # open its square, divide by the public square root, and map +/-1 to 0/1.
+  while True:
+    var r = Share.random_field()
+    var r_squared = Share.open_field(r * r)
+    if Field.is_zero(r_squared):
+      continue
+    var r_prime_inv = Field.inverse(Field.sqrt(r_squared))
+    var two_inv = Field.inverse(Field.from_int(2))
+    var c = Share.mul_field(r, r_prime_inv)
+    var a = Share.mul_field(Share.add_field(c, Field.one()), two_inv)
+    return Share.retag(a, 1)
+
+def pow2(i: int64) -> int64:
+  var p = 1
+  var k = 0
+  while k < i:
+    p = p * 2
+    k = k + 1
+  return p
+
+def combine_bits(bits: list[Share], n: int64) -> Share:
+  # Construction reference: standard arithmetic reconstruction of an integer
+  # from little-endian secret bits, also used by the Stoffel comparison examples.
+  var acc = Share.retag(bits[0], 64) * Share.from_clear_int(1, 64)
+  var i = 1
+  while i < n:
+    acc = acc + (Share.retag(bits[i], 64) * Share.from_clear_int(pow2(i), 64))
+    i = i + 1
+  return Share.retag(acc, 64)
+
+# Secret-shared [a < b] for bounded non-negative integers in [0, 2^l).
+# The masked reveal opens c = (2^l + a - b) + r, not a or b.
+# Construction reference: masked comparison via random-bit decomposition, as in
+# the Stoffel examples `mpc_secure_comparison/main.stfl` and
+# `mpc_select_minmax/main.stfl`; related published constructions include
+# Nishide and Ohta, "Multiparty Computation for Interval, Equality, and
+# Comparison Without Bit-Decomposition Protocol" (PKC 2007) and Catrina/Saxena,
+# "Secure Computation with Fixed-Point Numbers" (FC 2010).
+def less_than(a: Share, b: Share, l: int64, kappa: int64) -> Share:
+  var z = (Share.retag(a, 64) - Share.retag(b, 64)) + Share.from_clear_int(pow2(l), 64)
+  var rbits: list[Share] = []
+  var i = 0
+  while i < (l + 1):
+    rbits.append(random_bit())
+    i = i + 1
+  var r_low = combine_bits(rbits, l + 1)
+  var r_high = Share.retag(Share.random_int(kappa), 64)
+  var r = r_low + (r_high * Share.from_clear_int(pow2(l + 1), 64))
+  var c = (z + r).reveal()
+  var borrow = Share.from_clear_int(0, 1)
+  i = 0
+  while i < l:
+    var ci = (c shr i) and 1
+    var ri = rbits[i]
+    var rb = ri * borrow
+    if ci == 0:
+      borrow = Share.retag((ri + borrow) - rb, 1)
+    else:
+      borrow = Share.retag(rb, 1)
+    i = i + 1
+  var cl = (c shr l) and 1
+  var rl = rbits[l]
+  var rlb = rl * borrow
+  var zl = (rl + borrow) - (rlb * Share.from_clear_int(2, 1))
+  if cl == 1:
+    zl = Share.from_clear_int(1, 1) - zl
+  return Share.from_clear_int(1, 1) - Share.retag(zl, 1)
+
+# a if cond == 1 else b. This replaces branching on a private comparison bit.
+# Construction reference: standard arithmetic-circuit mux/select over a secret
+# bit, `b + cond * (a - b)`, from GMW-style circuit evaluation
+# (Goldreich, Micali, Wigderson, STOC 1987).
+def select(cond: Share, a: Share, b: Share) -> Share:
+  var aa = Share.retag(a, 64)
+  var bb = Share.retag(b, 64)
+  var c = Share.retag(cond, 64)
+  return bb + (c * (aa - bb))
+
+def eligible_ticket(ticket: Share, eligible: secret int64) -> Share:
+  # Ineligible participants receive a public max score so they cannot win unless
+  # everyone is ineligible. The eligibility bit itself is not opened.
+  # Construction reference: arithmetic masking with a secret bit, the same mux
+  # pattern `x + (1-bit) * penalty` used in Boolean/arithmetic MPC circuits.
+  var e: secret int64 = eligible
+  var not_e: secret int64 = Share.from_clear_int(1, 64) - e
+  return Share.retag(ticket, 64) + (not_e * Share.from_clear_int(255, 64))
+
+def private_lottery_winner_index(eligibilities: list[Share]) -> Share:
+  # General n-ticket lottery core. The public list length is the public number
+  # of participant clients for this round. Each iteration draws one private
+  # ticket and uses private comparison + mux/select to update the winner.
+  #
+  # A normal app might sort tickets or branch on `candidate < best`. Here the
+  # loop always has the same public shape, and the private less-than bit chooses
+  # the next state through arithmetic selection. That is why the tutorial has to
+  # implement less_than/select instead of relying on ordinary control flow.
+  var l = 9
+  var kappa = 8
+  var best_ticket = eligible_ticket(Share.random_int(8), eligibilities[0])
+  var best_index = Share.from_clear_int(0, 64)
+
+  var i = 1
+  while i < len(eligibilities):
+    var candidate_ticket = eligible_ticket(Share.random_int(8), eligibilities[i])
+    var take_candidate = less_than(candidate_ticket, best_ticket, l, kappa)
+    best_ticket = select(take_candidate, candidate_ticket, best_ticket)
+    best_index = select(take_candidate, Share.from_clear_int(i, 64), best_index)
+    i = i + 1
+
+  discard best_ticket
+  return best_index
+
+def main() -> int64:
+  # ClientStore keeps private payload ownership at the client boundary. The app
+  # can know how many clients participate in this local run, but each
+  # eligibility bit remains a private share until the final winner index opens.
+  var eligibilities: list[Share] = []
+  var client_count = ClientStore.get_number_input_clients()
+  for client_id in 0..client_count:
+    eligibilities.append(ClientStore.take_share(client_id, 0))
+
+  var best_index = private_lottery_winner_index(eligibilities)
+  return best_index.reveal()

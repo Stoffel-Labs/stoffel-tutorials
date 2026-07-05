@@ -1,0 +1,3 @@
+normal app:        collect plaintext -> store/query -> compute answer
+privacy-first app: define allowed fact -> compute over private inputs -> reveal only that fact
+MPC app:           secret-shared inputs -> Stoffel program -> authorized outputs
